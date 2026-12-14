@@ -17,5 +17,18 @@ Análisis econométrico con datos municipales 2003–2023 (modelos base, diagnó
 3. Abre `Codes/Proyecto_E1_completo.Rmd` y haz clic en **Knit**.
 4. Instala los paquetes que R te pida con `install.packages(...)`.
 
-## Autor
-Walo
+## Equipo
+
+| Integrante | Correo |
+|---|---|
+| Eduardo Mendoza Vargas | al.emvargas@centrogeo.edu.mx |
+| Fátima Miranda Pestaña | al.fmiranda@centrogeo.edu.mx |
+| Carlos David Suárez | al.csuarez@centrogeo.edu.mx |
+
+## Profesor
+
+Dr. Carlos J. Vilalta – cvilalta@centrogeo.edu.mx
+
+## Institución
+
+Centro de Investigación en Ciencias de Información Geoespacial (CentroGeo)

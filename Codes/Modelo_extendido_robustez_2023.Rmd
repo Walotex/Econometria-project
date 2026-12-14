@@ -1,0 +1,227 @@
+---
+title: "Modelo extendido y robustez 2023"
+subtitle: "Determinantes de las remuneraciones en los municipios de Yucatán"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+params:
+  nsim_impactos: 999
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 5, dpi = 110, fig.align = "center")
+library(readr); library(dplyr); library(tidyr); library(ggplot2)
+library(sf); library(spdep); library(spatialreg); library(lmtest)
+set.seed(2026)
+options(scipen = 999)
+theme_set(theme_minimal(base_size = 11))
+estrellas <- function(p) ifelse(p < .01, "***", ifelse(p < .05, "**", ifelse(p < .10, "*", "")))
+```
+
+Continúa [Modelos_base_2023](Modelos_base_2023.html). Aquí (1) se agrega la variable de **personal no remunerado en manufactura** que pidió el profesor y (2) se prueba qué tan robustos son los resultados a la matriz de pesos, a Mérida, a los municipios muy pequeños y al denominador.
+
+# 1. Datos
+
+```{r datos}
+u <- read_csv(file.path("datos", "SAIC_unificado_2003_2023.csv"), show_col_types = FALSE,
+              col_types = cols(CVEGEO = col_character())) |> filter(ANIO == 2023)
+tot <- u |> filter(NIVEL == "total")       |> select(CVEGEO, NOM_MUN, H001A, H001C, H010A, H010C, J000A, A111A)
+man <- u |> filter(NIVEL == "manufactura") |> select(CVEGEO, H001A_M = H001A, H010A_M = H010A)
+shp <- st_read(file.path("datos", "2024_1_31_MUN_EDITED", "2024_1_31_MUN_EDITED.shp"), quiet = TRUE) |>
+  st_transform(32616) |> select(CVEGEO)
+raw <- shp |> left_join(tot, by = "CVEGEO") |> left_join(man, by = "CVEGEO")
+
+# den = "ocupado" (principal) o "remunerado" (sensibilidad)
+construir <- function(raw, den = "ocupado") {
+  x <- if (den == "ocupado") mutate(raw, N = H001A, NM = H001A_M, NF = H001C) else
+                             mutate(raw, N = H010A, NM = H010A_M, NF = H010C)
+  x |>
+    mutate(REM = J000A * 1e3 / N, PB = A111A * 1e3 / N, MAN = NM / N, MUJ = NF / N,
+           NRM = (H001A_M - H010A_M) / H001A_M,        # % de personal NO remunerado dentro de la manufactura
+           lnREM = log(REM), lnPB = log(PB), lnPBc = lnPB - mean(lnPB))
+}
+d <- construir(raw)
+stopifnot(nrow(d) == 106, !anyNA(st_drop_geometry(d)[, c("lnREM", "MAN", "lnPB", "MUJ", "NRM")]))
+knitr::kable(summary(st_drop_geometry(d)[, c("REM", "MAN", "MUJ", "NRM")]) , caption = "Resumen de variables (ocupado)")
+```
+
+**NRM** = (personal ocupado en manufactura − personal remunerado en manufactura) / personal ocupado en manufactura. Es la parte de la manufactura municipal que trabaja sin sueldo (familiares, autoempleo). Se mide *dentro* de la manufactura para no mezclarla con MAN, que ya mide el peso de la manufactura en el empleo total.
+
+```{r cor}
+knitr::kable(round(cor(st_drop_geometry(d)[, c("lnREM", "MAN", "lnPB", "MUJ", "NRM")]), 2), caption = "Correlaciones de Pearson")
+```
+
+# 2. Funciones auxiliares
+
+```{r funciones}
+pesos <- function(x, tipo = "reina") {
+  nb <- if (tipo == "reina") poly2nb(x, queen = TRUE) else
+    make.sym.nb(knn2nb(knearneigh(st_centroid(st_geometry(x)), k = 5)))
+  nb2listw(nb, style = "W", zero.policy = TRUE)
+}
+
+ajusta <- function(f, x, lw) {
+  ols <- lm(f, data = x)
+  list(MCO  = ols,
+       SAR  = lagsarlm(f, data = x, listw = lw, zero.policy = TRUE),
+       SEM  = errorsarlm(f, data = x, listw = lw, zero.policy = TRUE),
+       SAC  = sacsarlm(f, data = x, listw = lw, zero.policy = TRUE),
+       SLX  = lmSLX(f, data = x, listw = lw, zero.policy = TRUE),
+       SDM  = lagsarlm(f, data = x, listw = lw, Durbin = TRUE, zero.policy = TRUE),
+       SDEM = errorsarlm(f, data = x, listw = lw, Durbin = TRUE, zero.policy = TRUE))
+}
+
+comparar <- function(mods, lw) {
+  g <- function(m, a) if (!is.null(m[[a]])) unname(m[[a]]) else NA_real_
+  tibble(modelo = names(mods),
+         k = sapply(mods, function(m) attr(logLik(m), "df")),
+         logLik = sapply(mods, function(m) as.numeric(logLik(m))),
+         AIC = sapply(mods, AIC), BIC = sapply(mods, BIC),
+         rho = sapply(mods, function(m) if (inherits(m, "Sarlm")) g(m, "rho") else NA_real_),
+         lambda = sapply(mods, function(m) if (inherits(m, "Sarlm")) g(m, "lambda") else NA_real_),
+         Moran_resid = sapply(mods, function(m) unname(moran.mc(as.numeric(residuals(m)), lw, nsim = 999, zero.policy = TRUE)$statistic)),
+         p_Moran = sapply(mods, function(m) moran.mc(as.numeric(residuals(m)), lw, nsim = 999, zero.policy = TRUE)$p.value)) |>
+    arrange(AIC) |> mutate(dAIC = AIC - min(AIC))
+}
+
+coefs <- function(m) {                                     # tabla de coeficientes con estrellas
+  s <- summary(m)
+  cm <- if (inherits(m, "Sarlm")) s$Coef else s$coefficients
+  rn <- sub("I\\.lnPBc\\.2\\.", "I(lnPBc^2)", rownames(cm))
+  setNames(sprintf("%.3f (%.3f)%s", cm[, 1], cm[, 2], estrellas(cm[, ncol(cm)])), rn)
+}
+
+tab_coef <- function(mods, lw) {
+  l <- lapply(mods, coefs)
+  nms <- unique(unlist(lapply(l, names)))
+  nms <- c(intersect(c("(Intercept)", "MAN", "lnPBc", "I(lnPBc^2)", "MUJ", "NRM"), nms),
+           sort(grep("^lag", nms, value = TRUE)))
+  out <- as.data.frame(sapply(l, function(v) ifelse(is.na(v[nms]), "", v[nms])))
+  out <- cbind(termino = nms, out)
+  fm <- function(x) ifelse(is.na(x), "", sprintf("%.3f", x))
+  cmp <- comparar(mods, lw)[match(names(mods), comparar(mods, lw)$modelo), ]
+  ex <- data.frame(termino = c("rho", "lambda"), rbind(fm(cmp$rho), fm(cmp$lambda)))
+  names(ex) <- names(out)
+  rownames(out) <- NULL
+  bind_rows(out, ex)
+}
+```
+
+# 3. Modelo extendido (referencia: reina, 106 municipios)
+
+```{r extendido}
+f_base <- lnREM ~ MAN + lnPBc + I(lnPBc^2) + MUJ
+f_ext  <- lnREM ~ MAN + lnPBc + I(lnPBc^2) + MUJ + NRM
+lw <- pesos(d)
+m_ext <- ajusta(f_ext, d, lw)
+```
+
+## 3.1 MCO extendido y comparación con el base
+
+```{r ols-ext}
+m_base_ols <- lm(f_base, d)
+anova_t <- anova(m_base_ols, m_ext$MCO)
+cat(sprintf("Prueba F de que NRM suma poder explicativo: F = %.2f, p = %.4f\n", anova_t$F[2], anova_t$`Pr(>F)`[2]))
+cat(sprintf("R2 ajustado: base %.3f -> extendido %.3f | AIC: base %.1f -> extendido %.1f | BIC: %.1f -> %.1f\n",
+            summary(m_base_ols)$adj.r.squared, summary(m_ext$MCO)$adj.r.squared,
+            AIC(m_base_ols), AIC(m_ext$MCO), BIC(m_base_ols), BIC(m_ext$MCO)))
+vif <- sapply(c("MAN", "lnPBc", "I(lnPBc^2)", "MUJ", "NRM"), function(v) {
+  r2 <- summary(lm(reformulate(setdiff(c("MAN", "lnPBc", "I(lnPBc^2)", "MUJ", "NRM"), v), response = v), data = d))$r.squared
+  1 / (1 - r2) })
+cat("VIF:", paste(names(vif), round(vif, 2), sep = " = ", collapse = " | "), "\n")
+print(bptest(m_ext$MCO)); print(shapiro.test(residuals(m_ext$MCO)))
+```
+
+## 3.2 Dependencia espacial
+
+```{r lm-ext}
+mo <- moran.mc(residuals(m_ext$MCO), lw, nsim = 999, alternative = "greater")
+cat(sprintf("I de Moran de residuales MCO extendido = %.3f (p = %.3f)\n", mo$statistic, mo$p.value))
+lmt <- lm.RStests(m_ext$MCO, lw, test = "all")
+knitr::kable(bind_rows(lapply(names(lmt), function(n) tibble(prueba = n, estadistico = unname(lmt[[n]]$statistic), p = lmt[[n]]$p.value))), digits = 4, caption = "Pruebas LM, modelo extendido")
+```
+
+## 3.3 Comparación de modelos y coeficientes
+
+```{r comp-ext}
+knitr::kable(comparar(m_ext, lw), digits = 3, caption = "Modelo extendido: ajuste (menor AIC es mejor)")
+knitr::kable(tab_coef(m_ext, lw), caption = "Modelo extendido: coeficientes, estimador (error estándar)")
+```
+
+## 3.4 Efectos directos e indirectos (SAR extendido)
+
+```{r imp-ext}
+r <- impacts(m_ext$SAR, listw = lw, R = params$nsim_impactos)
+s <- summary(r, zstats = TRUE, short = TRUE)
+est <- as.data.frame(s$res); pz <- as.data.frame(s$pzmat)
+knitr::kable(tibble(variable = c("MAN", "ln(PB)", "ln(PB)^2", "MUJ", "NRM"),
+  directo = sprintf("%.3f%s", est$direct, estrellas(pz$Direct)),
+  indirecto = sprintf("%.3f%s", est$indirect, estrellas(pz$Indirect)),
+  total = sprintf("%.3f%s", est$total, estrellas(pz$Total))), caption = "Impactos SAR extendido")
+```
+
+# 4. Robustez
+
+Se reestiman el modelo **base** y el **extendido** cambiando una cosa a la vez. Para cada escenario se reportan los coeficientes MCO y SAR, ρ, el I de Moran de los residuales MCO y el modelo con menor AIC.
+
+```{r robustez}
+escenarios <- list(
+  "Referencia (reina, 106)"        = list(den = "ocupado",    W = "reina", excl = NULL),
+  "W = 5 vecinos más cercanos"     = list(den = "ocupado",    W = "knn5",  excl = NULL),
+  "Sin Mérida"                     = list(den = "ocupado",    W = "reina", excl = "31050"),
+  "Sin municipios con < 100 ocupados en manufactura" = list(den = "ocupado",    W = "reina", excl = "chicos"),
+  "Denominador: personal remunerado" = list(den = "remunerado", W = "reina", excl = NULL))
+
+corre <- function(esc, f) {
+  x <- construir(raw, esc$den)
+  if (identical(esc$excl, "chicos")) x <- x |> filter(H001A_M >= 100)
+  else if (!is.null(esc$excl)) x <- x |> filter(!CVEGEO %in% esc$excl)
+  x <- x |> mutate(lnPBc = lnPB - mean(lnPB))
+  if (esc$den == "remunerado" && "NRM" %in% all.vars(f)) return(NULL)   # NRM no aplica con denominador remunerado
+  lw <- pesos(x, esc$W)
+  mods <- ajusta(f, x, lw)
+  cmp  <- comparar(mods, lw)
+  vars <- setdiff(all.vars(f)[-1], "lnPB")
+  vars <- c("MAN", "lnPBc", "I(lnPBc^2)", "MUJ", intersect("NRM", all.vars(f)))
+  cf <- function(m) { s <- summary(m); cm <- if (inherits(m, "Sarlm")) s$Coef else s$coefficients
+        sprintf("%.2f%s", cm[vars, 1], estrellas(cm[vars, ncol(cm)])) }
+  tibble(n = nrow(x), variable = vars, MCO = cf(mods$MCO), SAR = cf(mods$SAR),
+         rho_SAR = rep(sprintf("%.3f", mods$SAR$rho), length(vars)),
+         Moran_MCO = rep(sprintf("%.3f (p=%.2f)", cmp$Moran_resid[cmp$modelo == "MCO"], cmp$p_Moran[cmp$modelo == "MCO"]), length(vars)),
+         mejor_AIC = rep(cmp$modelo[1], length(vars)))
+}
+rob <- function(f) bind_rows(lapply(names(escenarios), function(nm) {
+  r <- corre(escenarios[[nm]], f); if (is.null(r)) NULL else mutate(r, escenario = nm, .before = 1) }))
+rob_base <- rob(f_base); rob_ext <- rob(f_ext)
+```
+
+## 4.1 Modelo base
+
+```{r rob-base}
+knitr::kable(rob_base, caption = "Robustez del modelo base. MCO y SAR: estimador con significancia")
+```
+
+## 4.2 Modelo extendido
+
+```{r rob-ext}
+knitr::kable(rob_ext, caption = "Robustez del modelo extendido (no aplica con denominador remunerado)")
+```
+
+# 5. Lectura rápida
+
+```{r lectura, include=FALSE}
+mejor_ext <- comparar(m_ext, lw)$modelo[1]
+```
+
+- Modelo extendido: el de menor AIC es **`r mejor_ext`**; Moran de residuales MCO = `r round(mo$statistic, 3)` (p = `r round(mo$p.value, 3)`).
+- Compara en la sección 4 si los signos de MAN, ln(PB), ln(PB)² y MUJ se mantienen entre escenarios y si ρ cambia de magnitud.
+
+# Reproducibilidad
+
+```{r sesion}
+sapply(c("sf", "spdep", "spatialreg", "lmtest"), function(p) as.character(packageVersion(p)))
+```

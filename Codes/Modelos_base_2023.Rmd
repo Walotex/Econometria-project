@@ -1,0 +1,176 @@
+---
+title: "Modelo base 2023: MCO y modelos de dependencia espacial"
+subtitle: "Determinantes de las remuneraciones en los municipios de Yucatán"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+params:
+  nsim_impactos: 999
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 5, dpi = 110, fig.align = "center")
+library(readr); library(dplyr); library(tidyr); library(ggplot2)
+library(sf); library(spdep); library(spatialreg); library(lmtest); library(patchwork)
+set.seed(2026)
+options(scipen = 999)
+theme_set(theme_minimal(base_size = 11))
+```
+
+Corte transversal de **2023**, 106 municipios, personal **ocupado** como denominador (decisión del equipo). Matriz de contigüidad tipo reina estandarizada por filas. Los modelos siguen la secuencia del curso: MCO, pruebas del multiplicador de Lagrange (LM), SAR, SEM, SAC, SLX y Durbin (SDM y SDEM).
+
+# 1. Datos y especificación
+
+```{r datos}
+f_csv <- file.path("datos", "SAIC_unificado_2003_2023.csv")
+f_shp <- file.path("datos", "2024_1_31_MUN_EDITED", "2024_1_31_MUN_EDITED.shp")
+
+u   <- read_csv(f_csv, show_col_types = FALSE, col_types = cols(CVEGEO = col_character())) |> filter(ANIO == 2023)
+tot <- u |> filter(NIVEL == "total")       |> select(CVEGEO, NOM_MUN, H001A, H001C, J000A, A111A)
+man <- u |> filter(NIVEL == "manufactura") |> select(CVEGEO, H001A_M = H001A)
+shp <- st_read(f_shp, quiet = TRUE) |> st_transform(32616) |> select(CVEGEO)
+
+d <- shp |> left_join(tot, by = "CVEGEO") |> left_join(man, by = "CVEGEO") |>
+  mutate(REM = J000A * 1e3 / H001A, PB = A111A * 1e3 / H001A,
+         MAN = H001A_M / H001A, MUJ = H001C / H001A,
+         lnREM = log(REM), lnPB = log(PB),
+         lnPBc = lnPB - mean(lnPB))     # centrada para reducir la colinealidad con el término cuadrático
+stopifnot(nrow(d) == 106, !anyNA(st_drop_geometry(d)[, c("lnREM", "MAN", "lnPB", "MUJ")]))
+
+nb <- poly2nb(d, queen = TRUE)
+lw <- nb2listw(nb, style = "W")
+cat("Municipios:", nrow(d), "| islas:", sum(card(nb) == 0), "| vecinos promedio:", round(mean(card(nb)), 2), "\n")
+```
+
+Especificación de referencia (con la forma funcional que sugirió el ESDA: ln(PB) con término cuadrático, MUJ y MAN lineales):
+
+**ln(REM) = β₀ + β₁ MAN + β₂ ln(PB) + β₃ ln(PB)² + β₄ MUJ + ε**
+
+con ln(PB) centrada en su media. Las variables ln(REM), MAN, ln(PB) y MUJ se definieron en el ESDA.
+
+```{r formula}
+f <- lnREM ~ MAN + lnPBc + I(lnPBc^2) + MUJ
+```
+
+# 2. MCO
+
+```{r ols}
+ols <- lm(f, data = d)
+tab_ols <- as.data.frame(summary(ols)$coefficients)
+names(tab_ols) <- c("Estimador", "Error est.", "t", "p")
+knitr::kable(tab_ols, digits = 4, caption = "MCO, variable dependiente ln(REM)")
+cat(sprintf("R2 = %.3f | R2 ajustado = %.3f | AIC = %.1f | n = %d\n",
+            summary(ols)$r.squared, summary(ols)$adj.r.squared, AIC(ols), nobs(ols)))
+
+# Colinealidad (VIF) y supuestos
+vif <- sapply(c("MAN", "lnPBc", "I(lnPBc^2)", "MUJ"), function(v) {
+  r2 <- summary(lm(reformulate(setdiff(c("MAN", "lnPBc", "I(lnPBc^2)", "MUJ"), v), response = v), data = d))$r.squared
+  1 / (1 - r2) })
+cat("VIF:", paste(names(vif), round(vif, 2), sep = " = ", collapse = " | "), "\n")
+print(bptest(ols))                      # heterocedasticidad
+print(shapiro.test(residuals(ols)))     # normalidad de residuales
+
+# Punto de inflexión de la cuadrática en ln(PB)
+b <- coef(ols); pc <- -b["lnPBc"] / (2 * b["I(lnPBc^2)"])
+cat(sprintf("Máximo de ln(REM) en ln(PB) = %.2f, es decir PB = %.0f miles de pesos por persona (rango observado %.0f a %.0f)\n",
+            pc + mean(d$lnPB), exp(pc + mean(d$lnPB)), min(d$PB), max(d$PB)))
+```
+
+## 2.1 ¿Hay dependencia espacial en los residuales?
+
+```{r moran-ols}
+mo <- moran.mc(residuals(ols), lw, nsim = 999, alternative = "greater")
+cat(sprintf("I de Moran de los residuales del MCO = %.3f (p = %.3f)\n", mo$statistic, mo$p.value))
+lm_tests <- lm.RStests(ols, lw, test = "all")
+tab_lm <- bind_rows(lapply(names(lm_tests), function(n) tibble(
+  prueba = n, estadistico = unname(lm_tests[[n]]$statistic), gl = unname(lm_tests[[n]]$parameter), p = lm_tests[[n]]$p.value)))
+knitr::kable(tab_lm, digits = 4, caption = "Pruebas del multiplicador de Lagrange (RSerr = error, RSlag = rezago, adj = robustas)")
+```
+
+# 3. Modelos espaciales
+
+```{r modelos}
+sar  <- lagsarlm(f, data = d, listw = lw)
+sem  <- errorsarlm(f, data = d, listw = lw)
+sac  <- sacsarlm(f, data = d, listw = lw)
+slx  <- lmSLX(f, data = d, listw = lw)
+sdm  <- lagsarlm(f, data = d, listw = lw, Durbin = TRUE)
+sdem <- errorsarlm(f, data = d, listw = lw, Durbin = TRUE)
+mods <- list(MCO = ols, SAR = sar, SEM = sem, SAC = sac, SLX = slx, SDM = sdm, SDEM = sdem)
+```
+
+## 3.1 Comparación de ajuste
+
+```{r comparacion}
+ll  <- sapply(mods, function(m) as.numeric(logLik(m)))
+aic <- sapply(mods, AIC)
+bic <- sapply(mods, BIC)
+k   <- sapply(mods, function(m) attr(logLik(m), "df"))
+mi  <- sapply(mods, function(m) { x <- moran.mc(as.numeric(residuals(m)), lw, nsim = 999); c(I = unname(x$statistic), p = x$p.value) })
+rho <- c(MCO = NA, SAR = sar$rho, SEM = NA, SAC = sac$rho, SLX = NA, SDM = sdm$rho, SDEM = NA)
+lam <- c(MCO = NA, SAR = NA, SEM = sem$lambda, SAC = sac$lambda, SLX = NA, SDM = NA, SDEM = sdem$lambda)
+comp <- tibble(modelo = names(mods), parametros = k, logLik = ll, AIC = aic, BIC = bic,
+               rho = rho, lambda = lam, Moran_resid = mi["I", ], p_Moran = mi["p", ]) |>
+  arrange(AIC) |> mutate(dAIC = AIC - min(AIC))
+knitr::kable(comp, digits = 3, caption = "Comparación de modelos, ordenados por AIC (menor es mejor)")
+```
+
+## 3.2 Coeficientes
+
+Estimador (error estándar) con * p < 0.10, ** p < 0.05, *** p < 0.01.
+
+```{r coeficientes}
+estrellas <- function(p) ifelse(p < .01, "***", ifelse(p < .05, "**", ifelse(p < .10, "*", "")))
+coef_tab <- function(m, nombre) {
+  s <- summary(m)
+  cm <- if (inherits(m, "lm") && !inherits(m, "Sarlm")) s$coefficients else s$Coef
+  rn <- sub("I\\.lnPBc\\.2\\.", "I(lnPBc^2)", rownames(cm))   # lmSLX renombra el término cuadrático
+  tibble(termino = rn, val = sprintf("%.3f (%.3f)%s", cm[, 1], cm[, 2], estrellas(cm[, ncol(cm)])), modelo = nombre)
+}
+orden <- c("(Intercept)", "MAN", "lnPBc", "I(lnPBc^2)", "MUJ", "lag.MAN", "lag.lnPBc", "lag.I(lnPBc^2)", "lag.MUJ")
+wide <- bind_rows(Map(coef_tab, mods, names(mods))) |>
+  pivot_wider(names_from = modelo, values_from = val) |>
+  mutate(termino = factor(termino, levels = orden)) |> arrange(termino) |> select(termino, all_of(names(mods)))
+fmt <- function(x) ifelse(is.na(x), "", sprintf("%.3f", x))
+extra <- data.frame(termino = c("rho", "lambda"), rbind(fmt(unname(rho)), fmt(unname(lam))))
+names(extra) <- c("termino", names(mods))
+wide <- mutate(wide, termino = as.character(termino), across(-termino, ~ ifelse(is.na(.x), "", .x)))
+knitr::kable(bind_rows(wide, extra), caption = "Coeficientes por modelo")
+```
+
+# 4. Efectos directos, indirectos y totales
+
+En SAR y SDM los coeficientes no se leen directamente: el efecto de un cambio en una variable se propaga a los vecinos. Se reportan los efectos con simulación (`r params$nsim_impactos` réplicas).
+
+```{r impactos}
+imp <- function(m, nombre) {
+  r <- impacts(m, listw = lw, R = params$nsim_impactos)
+  s <- summary(r, zstats = TRUE, short = TRUE)
+  est <- as.data.frame(s$res); pz <- as.data.frame(s$pzmat)
+  tibble(modelo = nombre, variable = c("MAN", "ln(PB)", "ln(PB)^2", "MUJ"),
+         directo  = sprintf("%.3f%s", est$direct,   estrellas(pz$Direct)),
+         indirecto = sprintf("%.3f%s", est$indirect, estrellas(pz$Indirect)),
+         total    = sprintf("%.3f%s", est$total,    estrellas(pz$Total)))
+}
+knitr::kable(bind_rows(imp(sar, "SAR"), imp(sdm, "SDM")), caption = "Impactos (efectos) de SAR y SDM")
+```
+
+# 5. Lectura rápida
+
+```{r lectura, include=FALSE}
+mejor <- comp$modelo[1]
+```
+
+- Los residuales del MCO tienen I de Moran = `r round(mo$statistic, 3)` (p = `r round(mo$p.value, 3)`).
+- El modelo con menor AIC es **`r mejor`**.
+- Revisa la tabla de comparación: un modelo "mejor" debe además dejar residuales sin autocorrelación espacial (columna `p_Moran` alta).
+
+# Reproducibilidad
+
+```{r sesion}
+sapply(c("sf", "spdep", "spatialreg", "lmtest"), function(p) as.character(packageVersion(p)))
+```

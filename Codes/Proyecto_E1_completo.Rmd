@@ -1,0 +1,517 @@
+---
+title: "Determinantes de las remuneraciones en los municipios de Yucatán"
+subtitle: "Resultados econométricos: modelos base y extendido, hipótesis, diagnósticos y panel 2003–2023"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    code_folding: hide
+params:
+  nsim_impactos: 999
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 5, dpi = 110, fig.align = "center")
+library(readr); library(dplyr); library(tidyr); library(ggplot2)
+library(sf); library(spdep); library(spatialreg); library(lmtest); library(sandwich)
+library(plm); library(splm)
+set.seed(2026); options(scipen = 999)
+theme_set(theme_minimal(base_size = 11))
+estrellas <- function(p) ifelse(p < .01, "***", ifelse(p < .05, "**", ifelse(p < .10, "*", "")))
+```
+
+**Estructura del documento.** Este cuaderno reúne en orden los cuatro análisis que antes estaban por separado (`Modelos_base_2023`, `Modelo_extendido_robustez_2023`, `Hipotesis_y_diagnosticos_2023` y `Panel_2003_2023`, que se conservan como respaldo). El ESDA está en su propia carpeta.
+
+1. Datos y variables
+2. Modelo base: MCO, pruebas LM y modelos espaciales
+3. Modelo extendido (+ personal no remunerado en manufactura)
+4. Robustez
+5. Pruebas de las hipótesis H1 a H6, errores robustos y observaciones influyentes
+6. Panel 2003–2023
+7. Resumen
+
+# 1. Datos y variables
+
+Corte transversal de **2023** (106 municipios) con personal **ocupado** como denominador, decisión del equipo. Matriz de contigüidad tipo reina, estandarizada por filas.
+
+| Variable | Qué mide | Cálculo |
+|---|---|---|
+| REM (dependiente) | Remuneración media por persona ocupada | Remuneraciones (J000A) ÷ personal ocupado (H001A), en logaritmo |
+| MAN | Peso manufacturero | Ocupados en manufactura ÷ ocupados totales |
+| PB | Productividad aparente | Producción bruta total (A111A) ÷ ocupados, ln(PB) y ln(PB)² centradas |
+| MUJ | Participación femenina | Mujeres ocupadas (H001C) ÷ ocupados totales |
+| NRM (solo extendido) | Informalidad manufacturera | (Ocupados − remunerados en manufactura) ÷ ocupados en manufactura |
+
+```{r datos}
+f_csv <- file.path("datos", "SAIC_unificado_2003_2023.csv")
+f_shp <- file.path("datos", "2024_1_31_MUN_EDITED", "2024_1_31_MUN_EDITED.shp")
+
+u_all <- read_csv(f_csv, show_col_types = FALSE, col_types = cols(CVEGEO = col_character()))
+u   <- u_all |> filter(ANIO == 2023)
+tot <- u |> filter(NIVEL == "total")       |> select(CVEGEO, NOM_MUN, H001A, H001C, H010A, H010C, J000A, A111A)
+man <- u |> filter(NIVEL == "manufactura") |> select(CVEGEO, H001A_M = H001A, H010A_M = H010A)
+shp <- st_read(f_shp, quiet = TRUE) |> st_transform(32616) |> select(CVEGEO)
+raw <- shp |> left_join(tot, by = "CVEGEO") |> left_join(man, by = "CVEGEO")
+
+# den = "ocupado" (principal) o "remunerado" (sensibilidad)
+construir <- function(raw, den = "ocupado") {
+  x <- if (den == "ocupado") mutate(raw, N = H001A, NM = H001A_M, NF = H001C) else
+                             mutate(raw, N = H010A, NM = H010A_M, NF = H010C)
+  x |> mutate(REM = J000A * 1e3 / N, PB = A111A * 1e3 / N, MAN = NM / N, MUJ = NF / N,
+              NRM = (H001A_M - H010A_M) / H001A_M,
+              lnREM = log(REM), lnPB = log(PB), lnPBc = lnPB - mean(lnPB))
+}
+d <- construir(raw)
+stopifnot(nrow(d) == 106, !anyNA(st_drop_geometry(d)[, c("lnREM", "MAN", "lnPB", "MUJ", "NRM")]))
+
+nb <- poly2nb(d, queen = TRUE)
+lw <- nb2listw(nb, style = "W")
+cat("Municipios:", nrow(d), "| islas:", sum(card(nb) == 0), "| vecinos promedio:", round(mean(card(nb)), 2), "\n")
+
+f_base <- lnREM ~ MAN + lnPBc + I(lnPBc^2) + MUJ
+f_ext  <- lnREM ~ MAN + lnPBc + I(lnPBc^2) + MUJ + NRM
+```
+
+```{r funciones}
+pesos <- function(x, tipo = "reina") {
+  nb <- if (tipo == "reina") poly2nb(x, queen = TRUE) else
+    make.sym.nb(knn2nb(knearneigh(st_centroid(st_geometry(x)), k = 5)))
+  nb2listw(nb, style = "W", zero.policy = TRUE)
+}
+
+ajusta <- function(f, x, lw) list(
+  MCO  = lm(f, data = x),
+  SAR  = lagsarlm(f, data = x, listw = lw, zero.policy = TRUE),
+  SEM  = errorsarlm(f, data = x, listw = lw, zero.policy = TRUE),
+  SAC  = sacsarlm(f, data = x, listw = lw, zero.policy = TRUE),
+  SLX  = lmSLX(f, data = x, listw = lw, zero.policy = TRUE),
+  SDM  = lagsarlm(f, data = x, listw = lw, Durbin = TRUE, zero.policy = TRUE),
+  SDEM = errorsarlm(f, data = x, listw = lw, Durbin = TRUE, zero.policy = TRUE))
+
+comparar <- function(mods, lw) {
+  mm <- lapply(mods, function(m) moran.mc(as.numeric(residuals(m)), lw, nsim = 999, zero.policy = TRUE))
+  g <- function(m, a) if (inherits(m, "Sarlm") && !is.null(m[[a]])) unname(m[[a]]) else NA_real_
+  tibble(modelo = names(mods),
+         k = sapply(mods, function(m) attr(logLik(m), "df")),
+         logLik = sapply(mods, function(m) as.numeric(logLik(m))),
+         AIC = sapply(mods, AIC), BIC = sapply(mods, BIC),
+         rho = sapply(mods, g, a = "rho"), lambda = sapply(mods, g, a = "lambda"),
+         Moran_resid = sapply(mm, function(z) unname(z$statistic)), p_Moran = sapply(mm, function(z) z$p.value)) |>
+    arrange(AIC) |> mutate(dAIC = AIC - min(AIC))
+}
+
+coefs <- function(m) {
+  s <- summary(m)
+  cm <- if (inherits(m, "Sarlm")) s$Coef else s$coefficients
+  rn <- sub("I\\.lnPBc\\.2\\.", "I(lnPBc^2)", rownames(cm))      # lmSLX renombra el término cuadrático
+  setNames(sprintf("%.3f (%.3f)%s", cm[, 1], cm[, 2], estrellas(cm[, ncol(cm)])), rn)
+}
+
+tab_coef <- function(mods, cmp) {
+  l <- lapply(mods, coefs)
+  nms <- unique(unlist(lapply(l, names)))
+  nms <- c(intersect(c("(Intercept)", "MAN", "lnPBc", "I(lnPBc^2)", "MUJ", "NRM"), nms), sort(grep("^lag", nms, value = TRUE)))
+  out <- as.data.frame(sapply(l, function(v) ifelse(is.na(v[nms]), "", v[nms])))
+  out <- cbind(termino = nms, out); rownames(out) <- NULL
+  fm <- function(x) ifelse(is.na(x), "", sprintf("%.3f", x))
+  cmp <- cmp[match(names(mods), cmp$modelo), ]
+  ex <- data.frame(termino = c("rho", "lambda"), rbind(fm(cmp$rho), fm(cmp$lambda)))
+  names(ex) <- names(out)
+  bind_rows(out, ex)
+}
+
+impactos <- function(m, nombre, vars) {
+  r <- spatialreg::impacts(m, listw = lw, R = params$nsim_impactos)
+  s <- summary(r, zstats = TRUE, short = TRUE)
+  est <- as.data.frame(s$res); pz <- as.data.frame(s$pzmat)
+  tibble(modelo = nombre, variable = vars,
+         directo  = sprintf("%.3f%s", est$direct,   estrellas(pz$Direct)),
+         indirecto = sprintf("%.3f%s", est$indirect, estrellas(pz$Indirect)),
+         total    = sprintf("%.3f%s", est$total,    estrellas(pz$Total)))
+}
+
+lm_tab <- function(m, lw) {
+  z <- lm.RStests(m, lw, test = "all")
+  bind_rows(lapply(names(z), function(n) tibble(prueba = n, estadistico = unname(z[[n]]$statistic), gl = unname(z[[n]]$parameter), p = z[[n]]$p.value)))
+}
+
+vif_tab <- function(vars, x) sapply(vars, function(v) {
+  r2 <- summary(lm(reformulate(setdiff(vars, v), response = v), data = x))$r.squared; 1 / (1 - r2) })
+```
+
+# 2. Modelo base
+
+**ln(REM) = β₀ + β₁ MAN + β₂ ln(PB) + β₃ ln(PB)² + β₄ MUJ + ε**, con ln(PB) centrada en su media.
+
+## 2.1 MCO
+
+```{r ols-base}
+m_base <- ajusta(f_base, d, lw)
+ols <- m_base$MCO
+tab_ols <- as.data.frame(summary(ols)$coefficients); names(tab_ols) <- c("Estimador", "Error est.", "t", "p")
+knitr::kable(tab_ols, digits = 4, caption = "MCO, variable dependiente ln(REM)")
+cat(sprintf("R2 = %.3f | R2 ajustado = %.3f | AIC = %.1f | n = %d\n", summary(ols)$r.squared, summary(ols)$adj.r.squared, AIC(ols), nobs(ols)))
+vb <- vif_tab(c("MAN", "lnPBc", "I(lnPBc^2)", "MUJ"), d)
+cat("VIF:", paste(names(vb), round(vb, 2), sep = " = ", collapse = " | "), "\n")
+print(bptest(ols)); print(shapiro.test(residuals(ols)))
+b <- coef(ols); pc <- -b["lnPBc"] / (2 * b["I(lnPBc^2)"])
+cat(sprintf("Máximo de ln(REM) en ln(PB) = %.2f, es decir PB = %.0f miles de pesos por persona (rango observado %.0f a %.0f)\n",
+            pc + mean(d$lnPB), exp(pc + mean(d$lnPB)), min(d$PB), max(d$PB)))
+```
+
+## 2.2 ¿Hay dependencia espacial en los residuales?
+
+```{r moran-base}
+mo_b <- moran.mc(residuals(ols), lw, nsim = 999, alternative = "greater")
+cat(sprintf("I de Moran de los residuales del MCO = %.3f (p = %.3f)\n", mo_b$statistic, mo_b$p.value))
+knitr::kable(lm_tab(ols, lw), digits = 4, caption = "Pruebas LM (RSerr = error, RSlag = rezago, adj = robustas)")
+```
+
+## 2.3 Modelos espaciales
+
+```{r comp-base}
+cmp_b <- comparar(m_base, lw)
+knitr::kable(cmp_b, digits = 3, caption = "Modelo base: ajuste, ordenado por AIC (menor es mejor)")
+knitr::kable(tab_coef(m_base, cmp_b), caption = "Modelo base: coeficientes, estimador (error estándar). * p<0.10, ** p<0.05, *** p<0.01")
+```
+
+## 2.4 Efectos directos, indirectos y totales
+
+```{r imp-base}
+knitr::kable(bind_rows(impactos(m_base$SAR, "SAR", c("MAN", "ln(PB)", "ln(PB)^2", "MUJ")),
+                       impactos(m_base$SDM, "SDM", c("MAN", "ln(PB)", "ln(PB)^2", "MUJ"))),
+             caption = "Impactos de SAR y SDM")
+```
+
+# 3. Modelo extendido
+
+Se agrega **NRM**: el porcentaje del personal de la manufactura que trabaja sin sueldo. Se mide dentro de la manufactura para no mezclarla con MAN.
+
+```{r cor-ext}
+knitr::kable(round(cor(st_drop_geometry(d)[, c("lnREM", "MAN", "lnPB", "MUJ", "NRM")]), 2), caption = "Correlaciones de Pearson")
+```
+
+## 3.1 MCO extendido y comparación con el base
+
+```{r ols-ext}
+m_ext <- ajusta(f_ext, d, lw)
+an <- anova(ols, m_ext$MCO)
+cat(sprintf("Prueba F de que NRM suma poder explicativo: F = %.2f, p = %.4f\n", an$F[2], an$`Pr(>F)`[2]))
+cat(sprintf("R2 ajustado: base %.3f -> extendido %.3f | AIC: base %.1f -> extendido %.1f | BIC: %.1f -> %.1f\n",
+            summary(ols)$adj.r.squared, summary(m_ext$MCO)$adj.r.squared, AIC(ols), AIC(m_ext$MCO), BIC(ols), BIC(m_ext$MCO)))
+ve <- vif_tab(c("MAN", "lnPBc", "I(lnPBc^2)", "MUJ", "NRM"), d)
+cat("VIF:", paste(names(ve), round(ve, 2), sep = " = ", collapse = " | "), "\n")
+print(bptest(m_ext$MCO)); print(shapiro.test(residuals(m_ext$MCO)))
+```
+
+## 3.2 Dependencia espacial y modelos
+
+```{r comp-ext}
+mo_e <- moran.mc(residuals(m_ext$MCO), lw, nsim = 999, alternative = "greater")
+cat(sprintf("I de Moran de residuales MCO extendido = %.3f (p = %.3f)\n", mo_e$statistic, mo_e$p.value))
+knitr::kable(lm_tab(m_ext$MCO, lw), digits = 4, caption = "Pruebas LM, modelo extendido")
+cmp_e <- comparar(m_ext, lw)
+knitr::kable(cmp_e, digits = 3, caption = "Modelo extendido: ajuste, ordenado por AIC")
+knitr::kable(tab_coef(m_ext, cmp_e), caption = "Modelo extendido: coeficientes, estimador (error estándar)")
+```
+
+## 3.3 Efectos directos e indirectos (SAR y SDM extendidos)
+
+```{r imp-ext}
+vn <- c("MAN", "ln(PB)", "ln(PB)^2", "MUJ", "NRM")
+knitr::kable(bind_rows(impactos(m_ext$SAR, "SAR", vn), impactos(m_ext$SDM, "SDM", vn)), caption = "Impactos, modelo extendido")
+```
+
+# 4. Robustez
+
+Se reestiman el modelo base y el extendido cambiando una cosa a la vez.
+
+```{r robustez}
+escenarios <- list(
+  "Referencia (reina, 106)"          = list(den = "ocupado",    W = "reina", excl = NULL),
+  "W = 5 vecinos más cercanos"       = list(den = "ocupado",    W = "knn5",  excl = NULL),
+  "Sin Mérida"                       = list(den = "ocupado",    W = "reina", excl = "31050"),
+  "Sin municipios con < 100 ocupados en manufactura" = list(den = "ocupado", W = "reina", excl = "chicos"),
+  "Denominador: personal remunerado" = list(den = "remunerado", W = "reina", excl = NULL))
+
+corre <- function(esc, f) {
+  x <- construir(raw, esc$den)
+  if (identical(esc$excl, "chicos")) x <- x |> filter(H001A_M >= 100)
+  else if (!is.null(esc$excl)) x <- x |> filter(!CVEGEO %in% esc$excl)
+  x <- x |> mutate(lnPBc = lnPB - mean(lnPB))
+  if (esc$den == "remunerado" && "NRM" %in% all.vars(f)) return(NULL)   # NRM no aplica con denominador remunerado
+  lw_r <- pesos(x, esc$W)
+  mods <- ajusta(f, x, lw_r); cmp <- comparar(mods, lw_r)
+  vars <- c("MAN", "lnPBc", "I(lnPBc^2)", "MUJ", intersect("NRM", all.vars(f)))
+  cf <- function(m) { s <- summary(m); cm <- if (inherits(m, "Sarlm")) s$Coef else s$coefficients
+        sprintf("%.2f%s", cm[vars, 1], estrellas(cm[vars, ncol(cm)])) }
+  tibble(n = nrow(x), variable = vars, MCO = cf(mods$MCO), SAR = cf(mods$SAR),
+         rho_SAR = sprintf("%.3f", mods$SAR$rho),
+         Moran_MCO = sprintf("%.3f (p=%.2f)", cmp$Moran_resid[cmp$modelo == "MCO"], cmp$p_Moran[cmp$modelo == "MCO"]),
+         mejor_AIC = cmp$modelo[1])
+}
+rob_esc <- function(f) bind_rows(lapply(names(escenarios), function(nm) {
+  r <- corre(escenarios[[nm]], f); if (is.null(r)) NULL else mutate(r, escenario = nm, .before = 1) }))
+knitr::kable(rob_esc(f_base), caption = "Robustez del modelo base. MCO y SAR: estimador con significancia")
+knitr::kable(rob_esc(f_ext), caption = "Robustez del modelo extendido (no aplica con denominador remunerado)")
+```
+
+# 5. Hipótesis, errores robustos y observaciones influyentes
+
+## 5.1 Pruebas de las hipótesis de la propuesta
+
+Pruebas de una cola al 5%. Para H2 se usa el coeficiente de ln(PB) centrada (elasticidad en la media).
+
+```{r hipotesis}
+mods <- list(base = m_base, ext = m_ext)
+coef1 <- function(m, term) {
+  if (inherits(m, "Sarlm")) { cm <- summary(m)$Coef; dist <- "z" } else { cm <- summary(m)$coefficients; dist <- "t" }
+  est <- cm[term, 1]; se <- cm[term, 2]
+  list(est = est, se = se, st = est / se, dist = dist, df = if (dist == "t") m$df.residual else Inf)
+}
+p_una <- function(st, dist, df, dir) if (dist == "t") pt(st, df, lower.tail = (dir == "<")) else pnorm(st, lower.tail = (dir == "<"))
+fila <- function(hip, desc, modelo, mod, term, dir) {
+  k <- coef1(mod, term); p <- p_una(k$st, k$dist, k$df, dir)
+  tibble(hipotesis = hip, prueba = desc, modelo = modelo, estimador = k$est, ee = k$se,
+         `H1 esperada` = ifelse(dir == ">", "> 0", "< 0"), p_una_cola = p,
+         decision = ifelse(p < .05, "Se rechaza H0 (apoya la hipótesis)", "No se rechaza H0"))
+}
+Hh <- bind_rows(
+  fila("H1", "β MAN > 0", "Base, MCO",      mods$base$MCO, "MAN", ">"),
+  fila("H1", "β MAN > 0", "Extendido, MCO", mods$ext$MCO,  "MAN", ">"),
+  fila("H2", "β ln(PB) > 0 (elasticidad en la media)", "Base, MCO",      mods$base$MCO, "lnPBc", ">"),
+  fila("H2", "β ln(PB) > 0 (elasticidad en la media)", "Extendido, MCO", mods$ext$MCO,  "lnPBc", ">"),
+  fila("H3", "β MUJ < 0", "Base, MCO",      mods$base$MCO, "MUJ", "<"),
+  fila("H3", "β MUJ < 0", "Extendido, MCO", mods$ext$MCO,  "MUJ", "<"),
+  fila("H5", "θ (W·MAN) > 0", "Base, SLX",      mods$base$SLX, "lag.MAN", ">"),
+  fila("H5", "θ (W·MAN) > 0", "Extendido, SLX", mods$ext$SLX,  "lag.MAN", ">"),
+  fila("H5", "θ (W·MAN) > 0", "Base, SDM",      mods$base$SDM, "lag.MAN", ">"),
+  fila("H5", "θ (W·MAN) > 0", "Extendido, SDM", mods$ext$SDM,  "lag.MAN", ">"))
+knitr::kable(Hh, digits = 4, caption = "H1, H2, H3 y H5")
+```
+
+**H4: dependencia espacial positiva.**
+
+```{r h4}
+mo_y <- moran.mc(d$lnREM, lw, nsim = 9999, alternative = "greater")
+r_sar <- function(m) { z <- unname(m$rho / m$rho.se);       c(est = unname(m$rho),    ee = unname(m$rho.se),    p = pnorm(z, lower.tail = FALSE)) }
+l_sem <- function(m) { z <- unname(m$lambda / m$lambda.se); c(est = unname(m$lambda), ee = unname(m$lambda.se), p = pnorm(z, lower.tail = FALSE)) }
+fr <- function(nombre, v, parametro) tibble(prueba = nombre, parametro = parametro, estimador = v["est"], ee = v["ee"], p_una_cola = v["p"],
+  decision = ifelse(v["p"] < .05, "Se rechaza H0 (apoya la hipótesis)", "No se rechaza H0"))
+H4 <- bind_rows(
+  tibble(prueba = "I de Moran global de ln(REM)", parametro = "I", estimador = unname(mo_y$statistic), ee = NA_real_,
+         p_una_cola = mo_y$p.value, decision = ifelse(mo_y$p.value < .05, "Se rechaza H0 (apoya la hipótesis)", "No se rechaza H0")),
+  fr("Base, SAR", r_sar(mods$base$SAR), "ρ"), fr("Extendido, SAR", r_sar(mods$ext$SAR), "ρ"),
+  fr("Base, SEM", l_sem(mods$base$SEM), "λ"), fr("Extendido, SEM", l_sem(mods$ext$SEM), "λ"))
+knitr::kable(H4, digits = 4, caption = "H4: I de Moran (9,999 permutaciones), ρ en SAR y λ en SEM")
+```
+
+**H5** y **H6**: H5 se evalúa arriba (θ de W·MAN). H6 compara el coeficiente de MAN con efectos fijos y con MCO, y se prueba en la sección 6 con el panel.
+
+## 5.2 Errores estándar robustos a heterocedasticidad (HC3)
+
+```{r robustos}
+rob_hc3 <- function(m, nom) {
+  cl <- coeftest(m); r <- coeftest(m, vcov = vcovHC(m, type = "HC3"))
+  tibble(modelo = nom, termino = rownames(cl), estimador = cl[, 1], ee_clasico = cl[, 2], p_clasico = cl[, 4], ee_HC3 = r[, 2], p_HC3 = r[, 4]) |>
+    mutate(cambia_conclusion = (p_clasico < .05) != (p_HC3 < .05))
+}
+R <- bind_rows(rob_hc3(mods$base$MCO, "Base"), rob_hc3(mods$ext$MCO, "Extendido"))
+knitr::kable(R, digits = 4, caption = "MCO con errores clásicos y robustos (HC3)")
+cat("Heterocedasticidad (Breusch-Pagan): base p =", round(bptest(mods$base$MCO)$p.value, 3),
+    "| extendido p =", round(bptest(mods$ext$MCO)$p.value, 3), "\n")
+cat("Conclusiones que cambian al usar HC3 al 5%:", sum(R$cambia_conclusion), "de", nrow(R), "\n")
+```
+
+## 5.3 Observaciones influyentes
+
+Distancia de Cook (umbral 4/n), apalancamiento (2k/n) y residuales estudentizados (|r| > 2.5).
+
+```{r influencia}
+n <- nrow(d)
+infl <- function(m, nom) { k <- length(coef(m))
+  tibble(modelo = nom, CVEGEO = d$CVEGEO, municipio = d$NOM_MUN, cook = cooks.distance(m), hat = hatvalues(m),
+         rstud = rstudent(m), umbral_cook = 4 / n, umbral_hat = 2 * k / n) }
+infl_df <- bind_rows(infl(mods$base$MCO, "Base"), infl(mods$ext$MCO, "Extendido"))
+flag <- infl_df |> filter(cook > umbral_cook | hat > umbral_hat | abs(rstud) > 2.5) |> arrange(modelo, desc(cook))
+knitr::kable(flag |> select(modelo, municipio, cook, hat, rstud), digits = 3, caption = "Municipios señalados por al menos un criterio")
+```
+
+```{r grafica-cook}
+g <- infl_df |> mutate(etq = ifelse(cook > umbral_cook | abs(rstud) > 2.5, municipio, NA))
+ggplot(g, aes(hat, rstud, size = cook)) +
+  geom_hline(yintercept = c(-2.5, 2.5), linetype = 2, colour = "grey60") +
+  geom_point(alpha = .6, colour = "#fd8d3c") +
+  geom_text(aes(label = etq), size = 3, vjust = -1, na.rm = TRUE, show.legend = FALSE) +
+  facet_wrap(~modelo) +
+  labs(title = "Apalancamiento y residuales estudentizados", x = "Apalancamiento", y = "Residual estudentizado", size = "Cook") +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+```{r sin-infl}
+quitar <- function(f, nom) {
+  m <- lm(f, d); out <- infl_df |> filter(modelo == nom, cook > 4 / n) |> pull(CVEGEO)
+  dd <- d |> filter(!CVEGEO %in% out) |> mutate(lnPBc = lnPB - mean(lnPB))
+  lw2 <- nb2listw(poly2nb(dd, queen = TRUE), style = "W", zero.policy = TRUE)
+  m2 <- lm(f, dd); sem2 <- errorsarlm(f, dd, lw2, zero.policy = TRUE)
+  cat(sprintf("%s: se excluyen %d municipios (Cook > 4/n): %s\n", nom, length(out), paste(d$NOM_MUN[d$CVEGEO %in% out], collapse = ", ")))
+  tibble(modelo = nom, termino = names(coef(m)), completa = coef(m), sin_influyentes = coef(m2),
+         cambio_pct = 100 * (coef(m2) - coef(m)) / abs(coef(m)),
+         p_completa = summary(m)$coefficients[, 4], p_sin = summary(m2)$coefficients[, 4],
+         lambda_SEM_sin = c(unname(sem2$lambda), rep(NA, length(coef(m)) - 1)))
+}
+knitr::kable(bind_rows(quitar(f_base, "Base"), quitar(f_ext, "Extendido")), digits = 3,
+             caption = "MCO con la muestra completa y sin los municipios con Cook > 4/n")
+```
+
+```{r dfbetas}
+db <- function(m, nom, v) { x <- dfbetas(m)[, v]; i <- which.max(abs(x))
+  tibble(modelo = nom, variable = v, max_abs_dfbeta = abs(x[i]), umbral = 2 / sqrt(n), municipio = d$NOM_MUN[i], n_sobre_umbral = sum(abs(x) > 2 / sqrt(n))) }
+knitr::kable(bind_rows(db(mods$base$MCO, "Base", "MAN"), db(mods$ext$MCO, "Extendido", "MAN"), db(mods$ext$MCO, "Extendido", "NRM"),
+                       db(mods$base$MCO, "Base", "MUJ"), db(mods$ext$MCO, "Extendido", "MUJ")), digits = 3,
+             caption = "Mayor |DFBETA| por variable y número de municipios por encima de 2/√n")
+```
+
+# 6. Panel 2003–2023
+
+Panel de los cinco Censos Económicos (2003, 2008, 2013, 2018 y 2023), con personal ocupado como denominador. Efectos fijos y aleatorios con efectos de año, prueba de Hausman y modelos espaciales de panel. Responde a la **H6**.
+
+## 6.1 Datos del panel
+
+```{r panel-datos}
+totp <- u_all |> filter(NIVEL == "total")       |> select(ANIO, CVEGEO, NOM_MUN, H001A, H001C, J000A, A111A)
+manp <- u_all |> filter(NIVEL == "manufactura") |> select(ANIO, CVEGEO, H001A_M = H001A, H010A_M = H010A)
+pp <- totp |> left_join(manp, by = c("ANIO", "CVEGEO")) |>
+  mutate(lnREM = log(J000A * 1e3 / H001A), lnPB = log(A111A * 1e3 / H001A),
+         MAN = H001A_M / H001A, MUJ = H001C / H001A, NRM = (H001A_M - H010A_M) / H001A_M)
+# Pesos corrientes de cada censo: ln(PB) se expresa como desviación de su media estatal de cada año (equivale a
+# deflactar con un índice común) y los efectos de año absorben el nivel de precios en ln(REM).
+pp <- pp |> group_by(ANIO) |> mutate(lnPBw = lnPB - mean(lnPB[is.finite(lnPB)])) |> ungroup()
+
+completos <- pp |> mutate(ok = is.finite(lnREM) & is.finite(lnPBw) & is.finite(MAN) & is.finite(MUJ) & is.finite(NRM)) |>
+  group_by(CVEGEO) |> summarise(ok = all(ok), n = n(), .groups = "drop") |> filter(ok, n == 5)
+excl <- pp |> filter(!CVEGEO %in% completos$CVEGEO) |> distinct(CVEGEO, NOM_MUN)
+cat("Municipios en el panel balanceado:", nrow(completos), "de 106\n")
+cat("Excluidos por datos reservados o remuneraciones iguales a cero en algún año:", paste(excl$NOM_MUN, collapse = ", "), "\n")
+
+pbal <- pp |> filter(CVEGEO %in% completos$CVEGEO) |> arrange(CVEGEO, ANIO) |> as.data.frame()
+pbal$ANIO <- as.integer(pbal$ANIO)
+knitr::kable(pbal |> group_by(ANIO) |> summarise(`REM mediana (miles $)` = median(exp(lnREM)), MAN = mean(MAN), MUJ = mean(MUJ), NRM = mean(NRM)),
+             digits = 3, caption = "Evolución de los promedios municipales (pesos corrientes)")
+```
+
+## 6.2 Modelos de panel no espaciales
+
+```{r plm}
+f_base_p <- lnREM ~ MAN + lnPBw + I(lnPBw^2) + MUJ
+f_ext_p  <- lnREM ~ MAN + lnPBw + I(lnPBw^2) + MUJ + NRM
+pd <- pdata.frame(pbal, index = c("CVEGEO", "ANIO"))
+ajusta_p <- function(f) { fy <- update(f, . ~ . + factor(ANIO)); list(
+  pooled = plm(fy, pd, model = "pooling"),
+  fe     = plm(fy, pd, model = "within",  effect = "individual"),
+  re     = plm(fy, pd, model = "random",  effect = "individual")) }
+pm <- list(base = ajusta_p(f_base_p), ext = ajusta_p(f_ext_p))
+
+tab_plm <- function(m, nombre) {            # errores robustos agrupados por municipio
+  v <- if (inherits(m, "plm")) vcovHC(m, type = "HC1", cluster = "group") else vcov(m)
+  ct <- coeftest(m, vcov = v)
+  tibble(modelo = nombre, termino = rownames(ct), est = ct[, 1], ee = ct[, 2], p = ct[, 4])
+}
+coefs_p <- bind_rows(lapply(names(pm), function(k) bind_rows(tab_plm(pm[[k]]$pooled, paste(k, "MCO agrupado")),
+                                                            tab_plm(pm[[k]]$fe, paste(k, "EF")), tab_plm(pm[[k]]$re, paste(k, "EA"))))) |>
+  filter(termino != "(Intercept)", !grepl("factor\\(ANIO\\)", termino)) |>
+  mutate(val = sprintf("%.3f (%.3f)%s", est, ee, estrellas(p))) |>
+  select(modelo, termino, val) |> pivot_wider(names_from = modelo, values_from = val)
+knitr::kable(coefs_p, caption = "Coeficientes, estimador (error estándar agrupado por municipio). Los efectos de año se incluyen y no se muestran")
+```
+
+```{r pruebas-panel}
+prueba <- function(k) { m <- pm[[k]]
+  tibble(modelo = k,
+         `F efectos individuales (EF vs MCO)` = pFtest(m$fe, m$pooled)$p.value,
+         `Breusch-Pagan (EA vs MCO)` = plmtest(m$pooled, type = "bp", effect = "individual")$p.value,
+         `Hausman (EF vs EA)` = phtest(m$fe, m$re)$p.value) }
+knitr::kable(bind_rows(lapply(names(pm), prueba)) |> mutate(across(-modelo, ~ ifelse(.x < .0001, "< 0.0001", sprintf("%.4f", .x)))),
+             caption = "p-valores. Hausman con p < 0.05: se prefieren efectos fijos")
+knitr::kable(bind_rows(lapply(names(pm), function(k) tibble(modelo = k, `R2 intra (EF)` = r.squared(pm[[k]]$fe), `R2 agrupado` = r.squared(pm[[k]]$pooled)))), digits = 3)
+```
+
+## 6.3 H6: el coeficiente de MAN con efectos fijos frente al de MCO transversal
+
+```{r h6}
+d23 <- pbal |> filter(ANIO == 2023)
+ols23_b <- lm(f_base_p, d23); ols23_e <- lm(f_ext_p, d23)
+h6 <- function(k, ols) {
+  fe <- tab_plm(pm[[k]]$fe, "fe") |> filter(termino == "MAN")
+  o  <- summary(ols)$coefficients["MAN", ]
+  z  <- (fe$est - o[1]) / sqrt(fe$ee^2 + o[2]^2)
+  tibble(modelo = k, `β MAN, MCO 2023` = o[1], `β MAN, EF` = fe$est, `EE EF` = fe$ee, `EE MCO` = o[2],
+         z = z, `p (H1: β EF < β MCO)` = pnorm(z), `p (sentido contrario: β EF > β MCO)` = pnorm(z, lower.tail = FALSE),
+         `β EF significativo` = fe$p < .05)
+}
+knitr::kable(bind_rows(h6("base", ols23_b), h6("ext", ols23_e)), digits = 3,
+  caption = "H6, comparación aproximada (supone independencia entre las dos estimaciones)")
+```
+
+## 6.4 Panel espacial
+
+Efectos fijos de municipio y año. Matriz de contigüidad tipo reina del panel balanceado, estandarizada por filas.
+
+```{r w-panel}
+shp_p <- st_read(f_shp, quiet = TRUE) |> st_transform(32616)
+shp_p <- shp_p[match(sort(unique(pbal$CVEGEO)), shp_p$CVEGEO), ]
+nb_p <- poly2nb(shp_p, queen = TRUE)
+cat("Islas:", sum(card(nb_p) == 0), "| vecinos promedio:", round(mean(card(nb_p)), 2), "\n")
+lw_p <- nb2listw(nb_p, style = "W", zero.policy = TRUE)
+stopifnot(identical(shp_p$CVEGEO, sort(unique(pbal$CVEGEO))))
+```
+
+```{r lm-panel}
+lmp <- function(f, nom) {
+  m <- plm(update(f, . ~ . + factor(ANIO)), pd, model = "pooling")
+  bind_rows(lapply(c("lml", "lme", "rlml", "rlme"), function(t) { z <- slmtest(m, listw = lw_p, test = t)
+    tibble(modelo = nom, prueba = t, estadistico = unname(z$statistic), p = z$p.value) }))
+}
+knitr::kable(bind_rows(lmp(f_base_p, "base"), lmp(f_ext_p, "extendido")), digits = 4,
+  caption = "LM de rezago (lml) y error (lme) y sus versiones robustas (rlml, rlme) sobre el MCO agrupado")
+```
+
+```{r spml}
+sp_fit <- function(f, nom) {
+  r <- list(SAR = spml(f, pd, listw = lw_p, model = "within", effect = "twoways", lag = TRUE,  spatial.error = "none"),
+            SEM = spml(f, pd, listw = lw_p, model = "within", effect = "twoways", lag = FALSE, spatial.error = "b"))
+  bind_rows(lapply(names(r), function(n) { ct <- summary(r[[n]])$CoefTable
+    tibble(modelo = paste(nom, n), termino = rownames(ct), est = ct[, 1], ee = ct[, 2], p = ct[, 4]) }))
+}
+sp_all <- bind_rows(sp_fit(f_base_p, "base"), sp_fit(f_ext_p, "ext")) |>
+  mutate(termino = ifelse(termino == "lambda" & grepl("SAR", modelo), "ρ (rezago)",
+                   ifelse(termino == "rho" & grepl("SEM", modelo), "λ (error)", termino)),
+         val = sprintf("%.3f (%.3f)%s", est, ee, estrellas(p)))
+knitr::kable(sp_all |> select(modelo, termino, val) |> pivot_wider(names_from = modelo, values_from = val),
+             caption = "Panel espacial con efectos fijos de municipio y año")
+```
+
+`splm` no reporta log-verosimilitudes comparables entre SAR y SEM, así que no se comparan por AIC. La elección se apoya en las pruebas LM.
+
+# 7. Resumen
+
+```{r resumen}
+man_fe_b <- tab_plm(pm$base$fe, "x") |> filter(termino == "MAN")
+man_fe_e <- tab_plm(pm$ext$fe, "x") |> filter(termino == "MAN")
+nrm_fe_e <- tab_plm(pm$ext$fe, "x") |> filter(termino == "NRM")
+```
+
+- **Modelo base (2023).** Los residuales del MCO tienen I de Moran = `r round(mo_b$statistic, 3)` (p = `r round(mo_b$p.value, 3)`). El modelo con menor AIC es **`r cmp_b$modelo[1]`**, pero la ventaja sobre el MCO es pequeña y los efectos indirectos son débiles.
+- **Modelo extendido (2023).** NRM mejora el ajuste (R² ajustado `r round(summary(ols)$adj.r.squared, 3)` → `r round(summary(m_ext$MCO)$adj.r.squared, 3)`) y MAN deja de ser significativo. Ahora los residuales sí muestran dependencia espacial (I = `r round(mo_e$statistic, 3)`, p = `r round(mo_e$p.value, 3)`), y el menor AIC es **`r cmp_e$modelo[1]`**.
+- **Errores robustos.** `r sum(R$cambia_conclusion)` de `r nrow(R)` conclusiones cambian al usar HC3.
+- **Panel.** Con efectos fijos, β de MAN = `r round(man_fe_b$est, 3)` en el base y `r round(man_fe_e$est, 3)` en el extendido (p = `r round(man_fe_e$p, 3)`); β de NRM = `r round(nrm_fe_e$est, 3)`. La H6 se rechaza en el sentido contrario: con efectos fijos el coeficiente de MAN **sube**.
+- **Limitaciones.** Asociación, no causalidad; REM y PB comparten denominador y NRM está parcialmente ligada a REM; precios no deflactados con INPC (efectos de año).
+
+# Reproducibilidad
+
+```{r sesion}
+sapply(c("sf", "spdep", "spatialreg", "lmtest", "sandwich", "plm", "splm"), function(p) as.character(packageVersion(p)))
+```

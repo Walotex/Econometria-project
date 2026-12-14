@@ -1,0 +1,183 @@
+---
+title: "Panel 2003–2023: efectos fijos, efectos aleatorios y panel espacial"
+subtitle: "Determinantes de las remuneraciones en los municipios de Yucatán"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 5, dpi = 110, fig.align = "center")
+library(readr); library(dplyr); library(tidyr); library(ggplot2)
+library(sf); library(spdep); library(plm); library(splm); library(lmtest); library(sandwich)
+set.seed(2026); options(scipen = 999)
+theme_set(theme_minimal(base_size = 11))
+estrellas <- function(p) ifelse(p < .01, "***", ifelse(p < .05, "**", ifelse(p < .10, "*", "")))
+```
+
+Panel de los cinco Censos Económicos (2003, 2008, 2013, 2018 y 2023) para los municipios de Yucatán, con personal **ocupado** como denominador. Se estiman efectos fijos y aleatorios (con efectos de año), la prueba de Hausman, y modelos espaciales de panel (SAR y SEM con efectos fijos), siguiendo la secuencia del curso. Responde a la **H6**.
+
+# 1. Datos
+
+```{r datos}
+u <- read_csv(file.path("datos", "SAIC_unificado_2003_2023.csv"), show_col_types = FALSE,
+              col_types = cols(CVEGEO = col_character()))
+tot <- u |> filter(NIVEL == "total")       |> select(ANIO, CVEGEO, NOM_MUN, H001A, H001C, J000A, A111A)
+man <- u |> filter(NIVEL == "manufactura") |> select(ANIO, CVEGEO, H001A_M = H001A, H010A_M = H010A)
+p <- tot |> left_join(man, by = c("ANIO", "CVEGEO")) |>
+  mutate(lnREM = log(J000A * 1e3 / H001A), lnPB = log(A111A * 1e3 / H001A),
+         MAN = H001A_M / H001A, MUJ = H001C / H001A, NRM = (H001A_M - H010A_M) / H001A_M)
+# La remuneración y la productividad se miden en pesos corrientes de cada censo. Para que sean comparables entre años,
+# ln(PB) se expresa como desviación de su media estatal de cada año (equivale a deflactar con un índice común), y
+# los efectos de año absorben el nivel de precios en ln(REM).
+p <- p |> group_by(ANIO) |> mutate(lnPBw = lnPB - mean(lnPB[is.finite(lnPB)])) |> ungroup()
+
+completos <- p |> mutate(ok = is.finite(lnREM) & is.finite(lnPBw) & is.finite(MAN) & is.finite(MUJ) & is.finite(NRM)) |>
+  group_by(CVEGEO) |> summarise(ok = all(ok), n = n(), .groups = "drop") |> filter(ok, n == 5)
+excl <- p |> filter(!CVEGEO %in% completos$CVEGEO) |> distinct(CVEGEO, NOM_MUN)
+cat("Municipios en el panel balanceado:", nrow(completos), "de 106\n")
+cat("Excluidos por datos reservados o remuneraciones iguales a cero en algún año:", paste(excl$NOM_MUN, collapse = ", "), "\n")
+
+pb <- p |> filter(CVEGEO %in% completos$CVEGEO) |> arrange(CVEGEO, ANIO) |> as.data.frame()
+pb$ANIO <- as.integer(pb$ANIO)
+```
+
+Variables: ln(REM), MAN, ln(PB) (desviación respecto a su media anual) y su cuadrado, MUJ, y NRM para el modelo extendido.
+
+```{r desc}
+knitr::kable(pb |> group_by(ANIO) |> summarise(`REM mediana (miles $)` = median(exp(lnREM)), MAN = mean(MAN), MUJ = mean(MUJ), NRM = mean(NRM)),
+             digits = 3, caption = "Evolución de los promedios municipales (pesos corrientes)")
+```
+
+# 2. Modelos de panel no espaciales
+
+```{r plm}
+f_base <- lnREM ~ MAN + lnPBw + I(lnPBw^2) + MUJ
+f_ext  <- lnREM ~ MAN + lnPBw + I(lnPBw^2) + MUJ + NRM
+pd <- pdata.frame(pb, index = c("CVEGEO", "ANIO"))
+# Efectos de año como variables indicadoras; efectos individuales fijos (EF) o aleatorios (EA)
+ajusta_p <- function(f) { fy <- update(f, . ~ . + factor(ANIO)); list(
+  pooled = plm(fy, pd, model = "pooling"),
+  fe     = plm(fy, pd, model = "within",  effect = "individual"),
+  re     = plm(fy, pd, model = "random",  effect = "individual")) }
+pm <- list(base = ajusta_p(f_base), ext = ajusta_p(f_ext))
+
+tab <- function(m, nombre) {                      # errores robustos agrupados por municipio
+  v <- if (inherits(m, "plm")) vcovHC(m, type = "HC1", cluster = "group") else vcov(m)
+  ct <- coeftest(m, vcov = v)
+  tibble(modelo = nombre, termino = rownames(ct), est = ct[, 1], ee = ct[, 2], p = ct[, 4])
+}
+coefs <- bind_rows(lapply(names(pm), function(k) bind_rows(tab(pm[[k]]$pooled, paste(k, "MCO agrupado")),
+                                                          tab(pm[[k]]$fe, paste(k, "EF")), tab(pm[[k]]$re, paste(k, "EA"))))) |>
+  filter(termino != "(Intercept)", !grepl("factor\\(ANIO\\)", termino)) |>
+  mutate(val = sprintf("%.3f (%.3f)%s", est, ee, estrellas(p))) |>
+  select(modelo, termino, val) |> pivot_wider(names_from = modelo, values_from = val)
+knitr::kable(coefs, caption = "Coeficientes, estimador (error estándar agrupado por municipio). Los efectos de año se incluyen y no se muestran")
+```
+
+## 2.1 ¿Efectos fijos, aleatorios o MCO agrupado?
+
+```{r pruebas}
+prueba <- function(k) {
+  m <- pm[[k]]
+  tibble(modelo = k,
+         `F efectos individuales (EF vs MCO)` = pFtest(m$fe, m$pooled)$p.value,
+         `Breusch-Pagan (EA vs MCO)` = plmtest(m$pooled, type = "bp", effect = "individual")$p.value,
+         `Hausman (EF vs EA)` = phtest(m$fe, m$re)$p.value)
+}
+knitr::kable(bind_rows(lapply(names(pm), prueba)) |> mutate(across(-modelo, ~ ifelse(.x < .0001, "< 0.0001", sprintf("%.4f", .x)))), caption = "p-valores. Hausman con p < 0.05: se prefieren efectos fijos")
+```
+
+```{r ajuste}
+knitr::kable(bind_rows(lapply(names(pm), function(k) tibble(modelo = k,
+  `R2 intra (EF)` = r.squared(pm[[k]]$fe), `R2 agrupado` = r.squared(pm[[k]]$pooled)))), digits = 3)
+```
+
+# 3. H6: el coeficiente de MAN con efectos fijos frente al de MCO transversal
+
+```{r h6}
+# MCO transversal 2023 sobre la misma muestra del panel
+d23 <- pb |> filter(ANIO == 2023)
+ols23_b <- lm(f_base, d23); ols23_e <- lm(f_ext, d23)
+h6 <- function(k, ols) {
+  fe <- tab(pm[[k]]$fe, "fe") |> filter(termino == "MAN")
+  o  <- summary(ols)$coefficients["MAN", ]
+  z  <- (fe$est - o[1]) / sqrt(fe$ee^2 + o[2]^2)
+  tibble(modelo = k, `β MAN, MCO 2023` = o[1], `β MAN, EF` = fe$est, `EE EF` = fe$ee, `EE MCO` = o[2],
+         z = z, `p (H1: β EF < β MCO)` = pnorm(z), `p (sentido contrario: β EF > β MCO)` = pnorm(z, lower.tail = FALSE),
+         `β EF significativo` = fe$p < .05)
+}
+knitr::kable(bind_rows(h6("base", ols23_b), h6("ext", ols23_e)), digits = 3,
+  caption = "H6, comparación aproximada (supone independencia entre las dos estimaciones, por lo que es conservadora o liberal según la correlación entre ambas)")
+```
+
+# 4. Panel espacial
+
+Se estima con efectos fijos de municipio y año. La matriz de pesos es la de contigüidad tipo reina del panel balanceado, estandarizada por filas.
+
+```{r w}
+shp <- st_read(file.path("datos", "2024_1_31_MUN_EDITED", "2024_1_31_MUN_EDITED.shp"), quiet = TRUE) |> st_transform(32616)
+shp <- shp[match(sort(unique(pb$CVEGEO)), shp$CVEGEO), ]
+nb <- poly2nb(shp, queen = TRUE)
+cat("Islas:", sum(card(nb) == 0), "| vecinos promedio:", round(mean(card(nb)), 2), "\n")
+lw <- nb2listw(nb, style = "W", zero.policy = TRUE)
+stopifnot(identical(shp$CVEGEO, sort(unique(pb$CVEGEO))))
+```
+
+## 4.1 Pruebas LM para panel
+
+```{r lm-panel}
+lmp <- function(f, nom) {
+  m <- plm(update(f, . ~ . + factor(ANIO)), pd, model = "pooling")
+  out <- lapply(c("lml", "lme", "rlml", "rlme"), function(t) { z <- slmtest(m, listw = lw, test = t); tibble(modelo = nom, prueba = t, estadistico = unname(z$statistic), p = z$p.value) })
+  bind_rows(out)
+}
+knitr::kable(bind_rows(lmp(f_base, "base"), lmp(f_ext, "extendido")), digits = 4,
+  caption = "LM de rezago (lml) y error (lme) y sus versiones robustas (rlml, rlme) sobre el MCO agrupado")
+```
+
+## 4.2 SAR y SEM de panel con efectos fijos
+
+```{r spml}
+sp <- function(f, nom) {
+  r <- list(
+    SAR = spml(f, pd, listw = lw, model = "within", effect = "twoways", lag = TRUE,  spatial.error = "none"),
+    SEM = spml(f, pd, listw = lw, model = "within", effect = "twoways", lag = FALSE, spatial.error = "b"))
+  lapply(names(r), function(n) {
+    s <- summary(r[[n]]); ct <- s$CoefTable
+    list(tab = tibble(modelo = paste(nom, n), termino = rownames(ct), est = ct[, 1], ee = ct[, 2], p = ct[, 4]),
+         logLik = as.numeric(s$logLik %||% NA))
+  }) |> setNames(names(r))
+}
+`%||%` <- function(a, b) if (is.null(a)) b else a
+spb <- sp(f_base, "base"); spe <- sp(f_ext, "ext")
+sp_all <- bind_rows(lapply(c(spb, spe), `[[`, "tab"))
+nombre_par <- function(modelo, termino) ifelse(termino == "lambda" & grepl("SAR", modelo), "ρ (rezago)",
+                                        ifelse(termino == "rho" & grepl("SEM", modelo), "λ (error)", termino))
+sp_all <- sp_all |> mutate(termino = nombre_par(modelo, termino), val = sprintf("%.3f (%.3f)%s", est, ee, estrellas(p)))
+knitr::kable(sp_all |> select(modelo, termino, val) |> pivot_wider(names_from = modelo, values_from = val),
+             caption = "Panel espacial con efectos fijos de municipio y año")
+```
+
+Nota: `splm` no reporta log-verosimilitudes comparables entre SAR y SEM (las calcula con distinta normalización), así que no se comparan por AIC. La elección se apoya en las pruebas LM de la sección 4.1.
+
+# 5. Lectura rápida
+
+```{r lectura, include=FALSE}
+man_fe_b <- tab(pm$base$fe, "x") |> filter(termino == "MAN")
+man_fe_e <- tab(pm$ext$fe, "x") |> filter(termino == "MAN")
+```
+
+- Efecto fijo de MAN: base = `r round(man_fe_b$est, 3)` (p = `r round(man_fe_b$p, 3)`), extendido = `r round(man_fe_e$est, 3)` (p = `r round(man_fe_e$p, 3)`).
+- Compara con el MCO transversal 2023 (sección 3) para la H6.
+- Revisa la sección 4: si ρ y λ son significativos con efectos fijos, hay dependencia espacial que los efectos fijos por sí solos no absorben.
+
+# Reproducibilidad
+
+```{r sesion}
+sapply(c("plm", "splm", "spdep", "lmtest", "sandwich"), function(p) as.character(packageVersion(p)))
+```

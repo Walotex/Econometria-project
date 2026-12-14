@@ -1,0 +1,186 @@
+---
+title: "Pruebas de hipótesis, errores robustos y observaciones influyentes"
+subtitle: "Determinantes de las remuneraciones en los municipios de Yucatán, 2023"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 5, dpi = 110, fig.align = "center")
+library(readr); library(dplyr); library(tidyr); library(ggplot2)
+library(sf); library(spdep); library(spatialreg); library(lmtest)
+if (!requireNamespace("sandwich", quietly = TRUE)) install.packages("sandwich", repos = "https://cloud.r-project.org")
+library(sandwich)
+set.seed(2026); options(scipen = 999)
+theme_set(theme_minimal(base_size = 11))
+estrellas <- function(p) ifelse(p < .01, "***", ifelse(p < .05, "**", ifelse(p < .10, "*", "")))
+```
+
+```{r datos}
+u <- read_csv(file.path("datos", "SAIC_unificado_2003_2023.csv"), show_col_types = FALSE,
+              col_types = cols(CVEGEO = col_character())) |> filter(ANIO == 2023)
+tot <- u |> filter(NIVEL == "total")       |> select(CVEGEO, NOM_MUN, H001A, H001C, H010A, J000A, A111A)
+man <- u |> filter(NIVEL == "manufactura") |> select(CVEGEO, H001A_M = H001A, H010A_M = H010A)
+shp <- st_read(file.path("datos", "2024_1_31_MUN_EDITED", "2024_1_31_MUN_EDITED.shp"), quiet = TRUE) |>
+  st_transform(32616) |> select(CVEGEO)
+d <- shp |> left_join(tot, by = "CVEGEO") |> left_join(man, by = "CVEGEO") |>
+  mutate(REM = J000A * 1e3 / H001A, PB = A111A * 1e3 / H001A, MAN = H001A_M / H001A, MUJ = H001C / H001A,
+         NRM = (H001A_M - H010A_M) / H001A_M, lnREM = log(REM), lnPB = log(PB), lnPBc = lnPB - mean(lnPB))
+lw <- nb2listw(poly2nb(d, queen = TRUE), style = "W")
+f_base <- lnREM ~ MAN + lnPBc + I(lnPBc^2) + MUJ
+f_ext  <- lnREM ~ MAN + lnPBc + I(lnPBc^2) + MUJ + NRM
+mods <- list(
+  base = list(MCO = lm(f_base, d), SAR = lagsarlm(f_base, d, lw), SEM = errorsarlm(f_base, d, lw),
+              SLX = lmSLX(f_base, d, lw), SDM = lagsarlm(f_base, d, lw, Durbin = TRUE)),
+  ext  = list(MCO = lm(f_ext, d),  SAR = lagsarlm(f_ext, d, lw),  SEM = errorsarlm(f_ext, d, lw),
+              SLX = lmSLX(f_ext, d, lw),  SDM = lagsarlm(f_ext, d, lw, Durbin = TRUE)))
+```
+
+# 1. Pruebas de las hipótesis de la propuesta
+
+Cada hipótesis se evalúa con la formulación estadística de la propuesta (pruebas de una cola). Decisión al 5%. Para H2 se usa el coeficiente de ln(PB) centrada, que es la elasticidad en el punto medio de productividad (ln(PB)² hace que la elasticidad cambie a lo largo del rango).
+
+```{r hipotesis}
+# estimador, error estándar, estadístico y p de una cola según la dirección esperada
+coef1 <- function(m, term) {
+  if (inherits(m, "Sarlm")) { cm <- summary(m)$Coef; dist <- "z" } else { cm <- summary(m)$coefficients; dist <- "t" }
+  est <- cm[term, 1]; se <- cm[term, 2]; st <- est / se
+  list(est = est, se = se, st = st, dist = dist, df = if (dist == "t") m$df.residual else Inf)
+}
+p_una <- function(st, dist, df, dir) {
+  if (dist == "t") pt(st, df, lower.tail = (dir == "<")) else pnorm(st, lower.tail = (dir == "<"))
+}
+fila <- function(hip, desc, modelo, mod, term, dir) {
+  k <- coef1(mod, term); p <- p_una(k$st, k$dist, k$df, dir)
+  tibble(hipotesis = hip, prueba = desc, modelo = modelo, estimador = k$est, ee = k$se,
+         `H1 esperada` = ifelse(dir == ">", "> 0", "< 0"), p_una_cola = p,
+         decision = ifelse(p < .05, "Se rechaza H0 (apoya la hipótesis)", "No se rechaza H0"))
+}
+H <- bind_rows(
+  fila("H1", "β MAN > 0", "Base, MCO",      mods$base$MCO, "MAN", ">"),
+  fila("H1", "β MAN > 0", "Extendido, MCO", mods$ext$MCO,  "MAN", ">"),
+  fila("H2", "β ln(PB) > 0 (elasticidad en la media)", "Base, MCO",      mods$base$MCO, "lnPBc", ">"),
+  fila("H2", "β ln(PB) > 0 (elasticidad en la media)", "Extendido, MCO", mods$ext$MCO,  "lnPBc", ">"),
+  fila("H3", "β MUJ < 0", "Base, MCO",      mods$base$MCO, "MUJ", "<"),
+  fila("H3", "β MUJ < 0", "Extendido, MCO", mods$ext$MCO,  "MUJ", "<"),
+  fila("H5", "θ (W·MAN) > 0", "Base, SLX",      mods$base$SLX, "lag.MAN", ">"),
+  fila("H5", "θ (W·MAN) > 0", "Extendido, SLX", mods$ext$SLX,  "lag.MAN", ">"),
+  fila("H5", "θ (W·MAN) > 0", "Base, SDM",      mods$base$SDM, "lag.MAN", ">"),
+  fila("H5", "θ (W·MAN) > 0", "Extendido, SDM", mods$ext$SDM,  "lag.MAN", ">"))
+knitr::kable(H, digits = 4, caption = "H1, H2, H3 y H5")
+```
+
+## H4: dependencia espacial positiva
+
+```{r h4}
+mo <- moran.mc(d$lnREM, lw, nsim = 9999, alternative = "greater")
+r_sar <- function(m) { z <- unname(m$rho / m$rho.se); c(est = unname(m$rho), ee = unname(m$rho.se), p = pnorm(z, lower.tail = FALSE)) }
+l_sem <- function(m) { z <- unname(m$lambda / m$lambda.se); c(est = unname(m$lambda), ee = unname(m$lambda.se), p = pnorm(z, lower.tail = FALSE)) }
+fr <- function(nombre, v, parametro) tibble(prueba = nombre, parametro = parametro, estimador = v["est"], ee = v["ee"], p_una_cola = v["p"],
+  decision = ifelse(v["p"] < .05, "Se rechaza H0 (apoya la hipótesis)", "No se rechaza H0"))
+H4 <- bind_rows(
+  tibble(prueba = "I de Moran global de ln(REM)", parametro = "I", estimador = unname(mo$statistic), ee = NA_real_,
+         p_una_cola = mo$p.value, decision = ifelse(mo$p.value < .05, "Se rechaza H0 (apoya la hipótesis)", "No se rechaza H0")),
+  fr("Base, SAR", r_sar(mods$base$SAR), "ρ"),  fr("Extendido, SAR", r_sar(mods$ext$SAR), "ρ"),
+  fr("Base, SEM", l_sem(mods$base$SEM), "λ"),  fr("Extendido, SEM", l_sem(mods$ext$SEM), "λ"))
+knitr::kable(H4, digits = 4, caption = "H4: I de Moran exploratoria (9,999 permutaciones), ρ en SAR y λ en SEM")
+
+lmt <- function(m, nom) { z <- lm.RStests(m, lw, test = "all"); tibble(modelo = nom, prueba = names(z), estadistico = sapply(z, function(a) unname(a$statistic)), p = sapply(z, function(a) a$p.value)) }
+knitr::kable(bind_rows(lmt(mods$base$MCO, "Base"), lmt(mods$ext$MCO, "Extendido")) |>
+  pivot_wider(names_from = modelo, values_from = c(estadistico, p)), digits = 4,
+  caption = "Pruebas LM sobre los residuales del MCO (error, rezago, versiones robustas y SARMA)")
+```
+
+## H6: no evaluable con un corte transversal
+
+H6 compara el coeficiente de MAN con efectos fijos contra el de MCO. Requiere el panel 2003–2023, que aún no se estima. Para el 2023, el MCO da β(MAN) = `r round(coef(mods$base$MCO)["MAN"], 3)` en el modelo base y `r round(coef(mods$ext$MCO)["MAN"], 3)` en el extendido (no significativo), de modo que la hipótesis tendría que reformularse si se conserva.
+
+```{r resumen-hip, include=FALSE}
+res <- H |> mutate(ok = p_una_cola < .05)
+```
+
+# 2. Errores estándar robustos a heterocedasticidad (MCO)
+
+Se comparan los errores clásicos con los HC3 (los más conservadores en muestras pequeñas). El interés es saber si las conclusiones dependen del supuesto de varianza constante.
+
+```{r robustos}
+rob <- function(m, nom) {
+  cl <- coeftest(m); r <- coeftest(m, vcov = vcovHC(m, type = "HC3"))
+  tibble(modelo = nom, termino = rownames(cl),
+         estimador = cl[, 1], ee_clasico = cl[, 2], p_clasico = cl[, 4], ee_HC3 = r[, 2], p_HC3 = r[, 4]) |>
+    mutate(cambia_conclusion = (p_clasico < .05) != (p_HC3 < .05))
+}
+R <- bind_rows(rob(mods$base$MCO, "Base"), rob(mods$ext$MCO, "Extendido"))
+knitr::kable(R, digits = 4, caption = "MCO con errores clásicos y robustos (HC3)")
+cat("Heterocedasticidad (Breusch-Pagan): base p =", round(bptest(mods$base$MCO)$p.value, 3),
+    "| extendido p =", round(bptest(mods$ext$MCO)$p.value, 3), "\n")
+cat("Conclusiones que cambian al usar HC3 al 5%:", sum(R$cambia_conclusion), "de", nrow(R), "\n")
+```
+
+# 3. Observaciones influyentes
+
+Se usan la distancia de Cook (umbral 4/n), el apalancamiento (umbral 2k/n) y los residuales estudentizados (|r| > 2.5), y se miden los DFBETAS de MAN y NRM.
+
+```{r influencia}
+n <- nrow(d)
+infl <- function(m, nom) {
+  k <- length(coef(m))
+  tibble(modelo = nom, CVEGEO = d$CVEGEO, municipio = d$NOM_MUN, cook = cooks.distance(m), hat = hatvalues(m),
+         rstud = rstudent(m), umbral_cook = 4 / n, umbral_hat = 2 * k / n)
+}
+I <- bind_rows(infl(mods$base$MCO, "Base"), infl(mods$ext$MCO, "Extendido"))
+I_flag <- I |> filter(cook > umbral_cook | hat > umbral_hat | abs(rstud) > 2.5) |> arrange(modelo, desc(cook))
+knitr::kable(I_flag |> select(modelo, municipio, cook, hat, rstud), digits = 3, caption = "Municipios señalados por al menos un criterio")
+```
+
+```{r grafica-cook}
+g <- I |> mutate(etq = ifelse(cook > umbral_cook | abs(rstud) > 2.5, municipio, NA))
+ggplot(g, aes(hat, rstud, size = cook)) +
+  geom_hline(yintercept = c(-2.5, 2.5), linetype = 2, colour = "grey60") +
+  geom_point(alpha = .6, colour = "#fd8d3c") +
+  geom_text(aes(label = etq), size = 3, vjust = -1, na.rm = TRUE, show.legend = FALSE) +
+  facet_wrap(~modelo) +
+  labs(title = "Apalancamiento y residuales estudentizados", x = "Apalancamiento", y = "Residual estudentizado", size = "Cook") +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+## ¿Cambian los resultados al quitar los municipios influyentes?
+
+```{r sin-infl}
+quitar <- function(f, nom) {
+  m <- lm(f, d); out <- I |> filter(modelo == nom, cook > 4 / n) |> pull(CVEGEO)
+  dd <- d |> filter(!CVEGEO %in% out)
+  dd <- dd |> mutate(lnPBc = lnPB - mean(lnPB))
+  lw2 <- nb2listw(poly2nb(dd, queen = TRUE), style = "W", zero.policy = TRUE)
+  m2 <- lm(f, dd); sem2 <- errorsarlm(f, dd, lw2, zero.policy = TRUE)
+  cmp <- function(a, b, nm) tibble(modelo = nom, termino = names(coef(a)), completa = coef(a), sin_influyentes = coef(b)) |> mutate(especificacion = nm)
+  cat(sprintf("%s: se excluyen %d municipios (Cook > 4/n): %s\n", nom, length(out), paste(d$NOM_MUN[d$CVEGEO %in% out], collapse = ", ")))
+  tibble(modelo = nom, termino = names(coef(m)), completa = coef(m), sin_influyentes = coef(m2),
+         cambio_pct = 100 * (coef(m2) - coef(m)) / abs(coef(m)),
+         p_completa = summary(m)$coefficients[, 4], p_sin = summary(m2)$coefficients[, 4],
+         lambda_SEM_sin = c(unname(sem2$lambda), rep(NA, length(coef(m)) - 1)))
+}
+Q <- bind_rows(quitar(f_base, "Base"), quitar(f_ext, "Extendido"))
+knitr::kable(Q, digits = 3, caption = "MCO con la muestra completa y sin los municipios con Cook > 4/n")
+```
+
+## DFBETAS de MAN y NRM (cuánto mueve un municipio el coeficiente)
+
+```{r dfbetas}
+db <- function(m, nom, v) { x <- dfbetas(m)[, v]; i <- which.max(abs(x))
+  tibble(modelo = nom, variable = v, max_abs_dfbeta = abs(x[i]), umbral = 2 / sqrt(n), municipio = d$NOM_MUN[i], n_sobre_umbral = sum(abs(x) > 2 / sqrt(n))) }
+knitr::kable(bind_rows(db(mods$base$MCO, "Base", "MAN"), db(mods$ext$MCO, "Extendido", "MAN"), db(mods$ext$MCO, "Extendido", "NRM"),
+                       db(mods$base$MCO, "Base", "MUJ"), db(mods$ext$MCO, "Extendido", "MUJ")), digits = 3,
+             caption = "Mayor |DFBETA| por variable y número de municipios por encima de 2/√n")
+```
+
+# Reproducibilidad
+
+```{r sesion}
+sapply(c("sf", "spdep", "spatialreg", "lmtest", "sandwich"), function(p) as.character(packageVersion(p)))
+```

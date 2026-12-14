@@ -1,0 +1,13 @@
+# Windows / Google Drive
+desktop.ini
+Thumbs.db
+
+# R
+.Rhistory
+.RData
+.Rproj.user/
+*_cache/
+*_files/
+
+# Credenciales
+.env

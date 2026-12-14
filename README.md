@@ -1,5 +1,5 @@
 
-# Proyecto – Econometría
+# Proyecto – Econometría 
 
 Análisis econométrico con datos municipales 2003–2023 (modelos base, diagnósticos, robustez, panel y mapas).
 
